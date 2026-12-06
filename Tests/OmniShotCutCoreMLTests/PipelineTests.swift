@@ -1,8 +1,33 @@
 import AVFoundation
 import Foundation
+import Testing
 import XCTest
 
 @_spi(Benchmarking) @testable import OmniShotCutCoreML
+
+private final class ProgressRecord: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [(Int, TimeInterval)] = []
+
+    func append(_ frames: Int, _ time: TimeInterval) {
+        lock.withLock { values.append((frames, time)) }
+    }
+
+    var snapshot: [(Int, TimeInterval)] { lock.withLock { values } }
+}
+
+@Test func progressReportsCompletedWindows() async throws {
+    for total in [60, 101, 191] {
+        let record = ProgressRecord()
+        let detector = OmniShotCut(windowModel: PipelineTests.StubModel(period: nil))
+        _ = try await detector.segments(from: PipelineTests.CountingSource(count: total)) {
+            record.append($0, $1)
+        }
+        let expected = total == 60 ? [60] : total == 101 ? [100, 101] : [100, 190, 191]
+        #expect(record.snapshot.map(\.0) == expected)
+        #expect(record.snapshot.map(\.1) == expected.map { Double($0 - 1) / 25 })
+    }
+}
 
 /// The pipeline around the model, with a stub in its place: windows of 100
 /// frames started every 90, the last one short and read as padded, each

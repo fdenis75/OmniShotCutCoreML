@@ -121,19 +121,26 @@ public actor OmniShotCut {
     /// same detector holds its video open while it waits; cancelled then, it
     /// throws when its turn comes, before decoding a frame. A call cancelled
     /// after the last frame was read returns its segments.
-    public func segments(in video: URL) async throws -> [ShotSegment] {
+    /// `progress` is called on the pipeline queue after each completed window,
+    /// with the number of frames analyzed and the last frame's video time.
+    public func segments(
+        in video: URL, progress: @escaping @Sendable (Int, TimeInterval) -> Void = { _, _ in }
+    ) async throws -> [ShotSegment] {
         guard FileManager.default.fileExists(atPath: video.path) else {
             throw OmniShotCutError.videoUnavailable(video)
         }
         let configuration = model.configuration
         let reader = try await FrameReader(
             url: video, width: configuration.width, height: configuration.height)
-        return try await segments(from: reader)
+        return try await segments(from: reader, progress: progress)
     }
 
     /// The whole pipeline over the model-sized RGB frames of one video, run
     /// on the pipeline queue. Cancelling the task stops it at the next frame.
-    func segments(from source: some FrameSource) async throws -> [ShotSegment] {
+    func segments(
+        from source: some FrameSource,
+        progress: @escaping @Sendable (Int, TimeInterval) -> Void = { _, _ in }
+    ) async throws -> [ShotSegment] {
         let cancellation = CancellationFlag()
         let handoff = Handoff(value: source)
         return try await withTaskCancellationHandler {
@@ -141,7 +148,7 @@ public actor OmniShotCut {
                 pipelineQueue.async {
                     continuation.resume(
                         with: Result {
-                            try self.pipeline(over: handoff.value, cancellation: cancellation)
+                            try self.pipeline(over: handoff.value, cancellation: cancellation, progress: progress)
                         })
                 }
             }
@@ -152,7 +159,8 @@ public actor OmniShotCut {
 
     /// The pipeline itself, blocking until the last window's segments.
     private nonisolated func pipeline(
-        over source: some FrameSource, cancellation: CancellationFlag
+        over source: some FrameSource, cancellation: CancellationFlag,
+        progress: @Sendable (Int, TimeInterval) -> Void
     ) throws -> [ShotSegment] {
         // Cancelled while it waited for another video's pipeline.
         if cancellation.isCancelled { throw CancellationError() }
@@ -187,6 +195,8 @@ public actor OmniShotCut {
             cuts += Self.cuts(
                 from: segments, windowStart: pending.start, validStart: pending.bounds.0,
                 validEnd: pending.bounds.1)
+            let completed = pending.start + pending.validLength
+            progress(completed, times[completed - 1])
         }
 
         // A full window is started only once a frame past it has been read:

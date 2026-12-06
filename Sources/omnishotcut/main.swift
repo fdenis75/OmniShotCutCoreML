@@ -93,7 +93,13 @@ struct Output: Encodable {
     var reruns: Int?
 }
 
+@Sendable func report(_ message: String, json: Bool) {
+    let handle = json ? FileHandle.standardError : FileHandle.standardOutput
+    handle.write(Data((message + "\n").utf8))
+}
+
 do {
+    report("Loading model: \(model.path)", json: json)
     let detector =
         if let verifier {
             try await OmniShotCut(
@@ -104,12 +110,18 @@ do {
             try await OmniShotCut(
                 model: model, computeUnits: computeUnits, fastPrediction: fastPrediction)
         }
+    report("Model loaded", json: json)
     let predictor = verifier == nil ? nil : detector.predictor
     var outputs: [Output] = []
-    for video in videos {
+    for (index, video) in videos.enumerated() {
         predictor?.resetStatistics()
         let started = Date()
-        let segments = try await detector.segments(in: video)
+        report("[\(index + 1)/\(videos.count)] Opening \(video.lastPathComponent)", json: json)
+        let jsonOutput = json
+        let segments = try await detector.segments(in: video) { frames, time in
+            report(String(format: "  Analyzed %d frames (video time %.1f s)", frames, time), json: jsonOutput)
+        }
+        report("  Assembled \(segments.count) segments", json: json)
         let elapsed = Date().timeIntervalSince(started)
         let statistics = predictor?.statistics
         if json {
