@@ -1,14 +1,16 @@
 import CoreML
 import Foundation
+import os
 @_spi(Benchmarking) import OmniShotCutCoreML
 
 // omnishotcut --model <path> [--compute-units ane|gpu|cpu|all]
-//     [--verifier <path> [--threshold <t>]] [--no-fast-prediction] [--json] <video>...
+//     [--verifier <path> [--threshold <t>]] [--no-fast-prediction]
+//     [--json] [--output <path>] [--progress] <video>...
 
 let usage = """
     usage: omnishotcut --model <path> [--compute-units ane|gpu|cpu|all]
                        [--verifier <path> [--threshold <t>]] [--no-fast-prediction]
-                       [--json] <video>...
+                       [--json] [--output <path>] [--progress] <video>...
 
     Prints the shots and transitions of each video. A model is a Core ML
     conversion of OmniShotCut v1.5: an .mlpackage, a compiled .mlmodelc, or a
@@ -22,6 +24,8 @@ let usage = """
       --threshold           exact mode's near-tie margin in logits, default \(OmniShotCut.defaultThreshold)
       --no-fast-prediction  load without the .fastPrediction specialization
       --json                print JSON
+      --output              write JSON output to a file
+      --progress            print progress updates to stderr
     """
 
 func fail(_ message: String? = nil) -> Never {
@@ -40,6 +44,8 @@ var computeUnits = MLComputeUnits.cpuAndNeuralEngine
 var threshold: Float?
 var fastPrediction = true
 var json = false
+var outputPath: URL?
+var showProgress = false
 var videos: [URL] = []
 var arguments = CommandLine.arguments.dropFirst()
 while let argument = arguments.popFirst() {
@@ -65,6 +71,10 @@ while let argument = arguments.popFirst() {
         threshold = value
     case "--no-fast-prediction": fastPrediction = false
     case "--json": json = true
+    case "--output":
+        guard let value = arguments.popFirst() else { fail("--output needs a path") }
+        outputPath = path(value)
+    case "--progress": showProgress = true
     case "-h", "--help":
         print(usage)
         exit(0)
@@ -75,6 +85,26 @@ while let argument = arguments.popFirst() {
 }
 guard let model, !videos.isEmpty else { fail() }
 if threshold != nil, verifier == nil { fail("--threshold needs --verifier") }
+
+final class ProgressReporter: Sendable {
+    private let lastReport = OSAllocatedUnfairLock(initialState: Date.distantPast)
+
+    func report(current: Double, duration: Double) {
+        let now = Date()
+        let shouldEmit = lastReport.withLock { last -> Bool in
+            if now.timeIntervalSince(last) >= 0.25 {
+                last = now
+                return true
+            }
+            return false
+        }
+        guard shouldEmit else { return }
+        let safeDuration = max(duration, 0.001)
+        let pct = min(99.9, max(0.0, (current / safeDuration) * 100.0))
+        let line = String(format: "PROGRESS %.2f %.2f %.1f\n", current, safeDuration, pct)
+        FileHandle.standardError.write(Data(line.utf8))
+    }
+}
 
 struct Output: Encodable {
     struct Segment: Encodable {
@@ -105,14 +135,27 @@ do {
                 model: model, computeUnits: computeUnits, fastPrediction: fastPrediction)
         }
     let predictor = verifier == nil ? nil : detector.predictor
+    let reporter = showProgress ? ProgressReporter() : nil
+    let wantJson = json || outputPath != nil
     var outputs: [Output] = []
     for video in videos {
         predictor?.resetStatistics()
         let started = Date()
-        let segments = try await detector.segments(in: video)
+        let progressCallback: (@Sendable (Double, Double) -> Void)? =
+            if let reporter {
+                { current, duration in
+                    reporter.report(current: current, duration: duration)
+                }
+            } else {
+                nil
+            }
+        let segments = try await detector.segments(in: video, onProgress: progressCallback)
         let elapsed = Date().timeIntervalSince(started)
         let statistics = predictor?.statistics
-        if json {
+        if showProgress {
+            FileHandle.standardError.write(Data("PROGRESS 1 1 100.0\n".utf8))
+        }
+        if wantJson {
             outputs.append(
                 Output(
                     video: video.path, seconds: elapsed,
@@ -139,10 +182,18 @@ do {
                     segment.boundary.name))
         }
     }
-    if json {
+    if wantJson {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        print(String(decoding: try encoder.encode(outputs), as: UTF8.self))
+        let encoded = try encoder.encode(outputs)
+        if let outputPath {
+            let parent = outputPath.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            try encoded.write(to: outputPath, options: .atomic)
+        }
+        if json {
+            print(String(decoding: encoded, as: UTF8.self))
+        }
     }
 } catch {
     FileHandle.standardError.write(Data("omnishotcut: \(error)\n".utf8))
